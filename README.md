@@ -1,0 +1,260 @@
+# patchkit
+
+Automatic patching for Ubuntu and Debian machines, with push notifications through [Pushover](https://pushover.net).
+
+One shared config file covers servers, LXC containers and desktops. The setup script detects the machine type and configures `unattended-upgrades` to match.
+
+## Contents
+
+- [Purpose](#purpose)
+- [Prerequisites](#prerequisites)
+- [Installation](#installation)
+- [How it works](#how-it-works)
+- [Configuration](#configuration)
+- [Notifications](#notifications)
+- [Testing](#testing)
+- [Updating and removing](#updating-and-removing)
+- [Troubleshooting](#troubleshooting)
+- [Security](#security)
+- [Limitations](#limitations)
+
+## Purpose
+
+- Install updates twice a day without manual work.
+- Reboot only when an update requires it, and only at a fixed time.
+- Make a sound only when someone needs to act.
+- Report failures that normally go unnoticed, such as broken repositories.
+
+## Prerequisites
+
+| Requirement | Details |
+|---|---|
+| Operating system | Ubuntu or Debian based, with `apt` and `systemd` |
+| Access | Root or `sudo` |
+| Network | The package repositories and `api.pushover.net` over HTTPS |
+| Pushover | A user key and an application token |
+| Git | To clone this repository |
+
+Setup installs `unattended-upgrades` and `curl` if they are missing.
+
+**Not supported:** Proxmox hosts (setup refuses to run) and systems without `apt`, such as Alpine.
+
+**Time zone:** all times use the machine's own time zone. Check it with `timedatectl`, and change it if needed:
+
+```bash
+sudo timedatectl set-timezone Europe/Copenhagen
+```
+
+## Installation
+
+1. Clone the repository:
+
+   ```bash
+   sudo apt install -y git
+   sudo git clone https://github.com/mskydt/patchkit.git /opt/patchkit
+   ```
+
+2. Preview the settings. This changes nothing:
+
+   ```bash
+   sudo /opt/patchkit/patchkit-setup --dry-run
+   ```
+
+3. Install:
+
+   ```bash
+   sudo /opt/patchkit/patchkit-setup
+   ```
+
+Setup asks for the Pushover keys the first time and ends by sending a test message.
+
+## How it works
+
+| Time | What happens |
+|---|---|
+| 01:00 and 13:00 | Package lists are downloaded |
+| 01:30 and 13:30 | Updates are installed, then `patchkit-notify` runs |
+| 03:00 | The machine reboots, if an update requires it and automatic reboot is on |
+
+Download and install times vary by up to 10 minutes.
+
+### Files in this repository
+
+| File | Purpose |
+|---|---|
+| `patchkit.conf` | Shared settings for all machines |
+| `patchkit-setup` | Applies the settings to a machine |
+| `patchkit-notify` | Reads the result of each run and sends a message |
+
+### Files on each machine
+
+| File | Purpose |
+|---|---|
+| `/etc/patchkit/patchkit.conf` | Installed copy of the shared settings |
+| `/etc/patchkit/secrets.conf` | Pushover keys, readable by root only |
+| `/etc/patchkit/local.conf` | Optional exceptions for this machine |
+| `/etc/patchkit/effective.conf` | The detected type and active level, written by setup |
+| `/usr/local/sbin/patchkit-notify` | Installed notification script |
+| `/etc/apt/apt.conf.d/zz-patchkit` | Settings for `unattended-upgrades` |
+| `/etc/systemd/system/apt-daily*.d/patchkit.conf` | Schedule and notification hook |
+| `/var/lib/patchkit/` | Remembers what has already been reported |
+
+## Configuration
+
+`patchkit.conf` explains every setting. The defaults are:
+
+| Machine type | Notification level | Automatic reboot |
+|---|---|---|
+| Server | `changes` | Yes, 03:00 |
+| LXC container | `action` | Yes, 03:00 |
+| Desktop | `action` | No |
+
+A machine with a graphical login counts as a desktop.
+
+### Change one machine only
+
+Put only the lines that differ in `/etc/patchkit/local.conf`, then run setup again. For example, for a server with a graphical login that should reboot later:
+
+```bash
+sudo mkdir -p /etc/patchkit
+printf 'PROFILE=server\nREBOOT_TIME=04:30\n' | sudo tee /etc/patchkit/local.conf
+sudo /opt/patchkit/patchkit-setup
+```
+
+### Which updates are installed
+
+`UPDATE_SCOPE=default` installs what the distribution selects, mainly security updates. `UPDATE_SCOPE=all` adds its regular updates. Third-party repositories are not included.
+
+## Notifications
+
+### Levels
+
+Each level includes the ones above it in this table.
+
+| Level | You are told about |
+|---|---|
+| `none` | Nothing |
+| `errors` | Failures |
+| `action` | A reboot you need to do yourself |
+| `changes` | Installed updates and automatic reboots |
+| `all` | Runs with nothing to update |
+
+### Messages
+
+| Title | Meaning | Alert |
+|---|---|---|
+| ✅ OK | Updates installed, or nothing to do | Silent |
+| 🔄 REBOOT | Reboots by itself at the set time | Silent |
+| 🔄 REBOOT NEEDED | Reboot the machine when convenient | Sound |
+| ❌ FAILED | Check the machine today | Sound |
+
+Silent messages are deleted after 7 days. An unchanged failure is repeated at most once every 24 hours.
+
+### Examples
+
+```
+✅ server1: OK
+Action: none
+Updated: 3 (openssl curl libssl3t64)
+```
+
+```
+🔄 desktop1: REBOOT NEEDED
+Action: reboot when convenient
+Updated: 2 (linux-image-generic linux-generic)
+```
+
+```
+❌ container1: FAILED
+Action: check today
+Planned updates: 0
+E: The repository 'http://... Release' does not have a Release file.
+Log: journalctl -u apt-daily-upgrade
+```
+
+### What counts as a failure
+
+- `unattended-upgrades` logs an error.
+- A package repository cannot be read, after one retry.
+- The update service ends with an error.
+- `unattended-upgrades` has not run for 3 days.
+
+## Testing
+
+### Test a machine
+
+```bash
+# Send a test message
+sudo patchkit-notify --test
+
+# Show the next scheduled runs
+systemctl list-timers 'apt-daily*'
+
+# Simulate an update run without installing anything
+sudo unattended-upgrade --dry-run --debug
+
+# Start a real update run now, including the notification
+sudo systemctl start apt-daily-upgrade.service
+```
+
+The last command installs updates. If one of them requires a reboot, the machine reboots at the set time.
+
+### What has been tested
+
+| Area | Status |
+|---|---|
+| Real upgrade run on Ubuntu 24.04 | Tested |
+| Every message type and notification level | Tested, with Pushover simulated |
+| Repeated failures, broken repository, failed delivery | Tested, with Pushover simulated |
+| Setup from a fresh clone, key entry, uninstall | Tested, with systemd simulated |
+| Timers and scheduled reboot | Not tested |
+| LXC containers, Debian, Raspberry Pi OS | Not tested |
+
+Try it on one unimportant machine first.
+
+## Updating and removing
+
+Update:
+
+```bash
+sudo git -C /opt/patchkit pull
+sudo /opt/patchkit/patchkit-setup
+```
+
+The Pushover keys and `local.conf` are kept.
+
+Remove:
+
+```bash
+sudo /opt/patchkit/patchkit-setup --uninstall
+```
+
+This removes patchkit's settings but keeps `/etc/patchkit` and the installed packages. The distribution's own update settings apply again.
+
+## Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| No test message | Check the keys in `/etc/patchkit/secrets.conf`, then run setup again |
+| Wrong machine type | Set `PROFILE` in `local.conf`, then run setup again |
+| Setup turns automatic reboot off | `systemd-logind` does not respond. In an LXC container, enabling nesting often fixes it |
+| Reboot at the wrong hour | Check the time zone with `timedatectl` |
+
+Logs:
+
+```bash
+journalctl -u apt-daily-upgrade
+sudo less /var/log/unattended-upgrades/unattended-upgrades.log
+```
+
+## Security
+
+- The Pushover keys are stored only on each machine, never in this repository.
+- The scripts run as root. Review changes before you pull them, and do not automate `git pull`.
+- Never commit `secrets.conf` or `local.conf`. Both are listed in `.gitignore`.
+
+## Limitations
+
+- A machine that is down cannot send a message. Use an external monitor to detect that.
+- Containers share the host's kernel, so kernel updates must be installed on the host.
+- A reboot can interrupt running jobs, such as backups. Plan `REBOOT_TIME` around them.
