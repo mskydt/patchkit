@@ -1,0 +1,98 @@
+#!/bin/bash
+# patchkit-notify: runs after each unattended-upgrades run.
+# Use "patchkit-notify --test" to send a test message.
+export LC_ALL=C
+ETC=/etc/patchkit
+STATE=/var/lib/patchkit
+LOG=/var/log/unattended-upgrades/unattended-upgrades.log
+mkdir -p "$STATE"
+
+. "$ETC/patchkit.conf"
+[ -f "$ETC/local.conf" ] && . "$ETC/local.conf"
+. "$ETC/secrets.conf"
+. "$ETC/effective.conf"     # written by patchkit-setup: LEVEL, REBOOT, TYPE
+
+send() { # icon status priority message
+  local keep=()
+  [ "$3" -lt 0 ] && keep=(--form-string "ttl=$((INFO_KEEP_DAYS * 86400))")
+  # Keys go through stdin so they never show up in the process list
+  printf 'form-string = "token=%s"\nform-string = "user=%s"\n' \
+    "$PUSHOVER_TOKEN" "$PUSHOVER_USER" |
+    curl -fsS -m 20 --retry 3 -K - "${keep[@]}" \
+      --form-string "priority=$3" \
+      --form-string "title=$1 $(hostname): $2" \
+      --form-string "message=${4:0:1000}" \
+      https://api.pushover.net/1/messages.json
+}
+
+if [ "$1" = --test ]; then
+  send "🔔" TEST 0 "Type: $TYPE
+Level: $LEVEL
+Automatic reboot: $REBOOT"
+  exit
+fi
+
+rank() { case $1 in none) echo 0;; errors) echo 1;; action) echo 2;; changes) echo 3;; all) echo 4;; esac; }
+wants() { [ "$(rank "$LEVEL")" -ge "$(rank "$1")" ]; }
+wants errors || exit 0
+
+# --- Read the newest run from the log, unless already reported ----
+PKGS=""; ERR=""
+RUN=$(tac "$LOG" 2>/dev/null | sed '/Starting unattended upgrades script/q')
+START=$(tail -1 <<<"$RUN")
+if [ "$START" != "$(cat "$STATE/last-run" 2>/dev/null)" ]; then
+  PKGS=$(sed -n 's/.*Packages that will be upgraded: *//p' <<<"$RUN" | head -1)
+  ERR=$(grep ' ERROR ' <<<"$RUN" | tac | head -3)
+fi
+COUNT=$(wc -w <<<"$PKGS")
+
+# --- Catch broken repositories, with one retry for short outages --
+apt_check() { apt-get -qq -o APT::Update::Error-Mode=any -o DPkg::Lock::Timeout=120 update 2>&1; }
+if ! UPD=$(apt_check); then
+  sleep "${RETRY_WAIT:-60}"
+  UPD=$(apt_check) || ERR+="${ERR:+$'\n'}$(grep '^E:' <<<"$UPD" | head -3)"
+fi
+# --- Catch an updater that crashes or never gets to run ------------
+[ -n "$(find "$LOG" -mtime -3 2>/dev/null)" ] ||
+  ERR+="${ERR:+$'\n'}unattended-upgrades has not run for 3 days"
+[ "${SERVICE_RESULT:-success}" = success ] || ERR+="${ERR:+$'\n'}Service result: $SERVICE_RESULT"
+
+# --- Decide -------------------------------------------------------
+SUMMARY="Updated: $COUNT"
+[ "$COUNT" -gt 0 ] && SUMMARY+=" ($(cut -d' ' -f1-5 <<<"$PKGS")$([ "$COUNT" -gt 5 ] && echo ' ...'))"
+
+rc=0
+if [ -n "$ERR" ]; then
+  # Digits are ignored so timestamps do not make an old error look new
+  HASH=$(tr -d '0-9' <<<"$ERR" | sha256sum)
+  if [ "$HASH" != "$(cat "$STATE/last-error" 2>/dev/null)" ] ||
+     [ -z "$(find "$STATE/last-error" -mmin -$((ERROR_REPEAT_HOURS * 60 - 30)))" ]; then
+    send "❌" FAILED "$PRIO_FAILED" "Action: check today
+Planned updates: $COUNT
+$ERR
+Log: journalctl -u apt-daily-upgrade" && echo "$HASH" > "$STATE/last-error" || rc=1
+  fi
+else
+  rm -f "$STATE/last-error"
+  if [ "$COUNT" -gt 0 ] && [ -f /var/run/reboot-required ]; then
+    if [ "$REBOOT" = no ]; then
+      wants action && { send "🔄" "REBOOT NEEDED" "$PRIO_ACTION" "Action: reboot when convenient
+$SUMMARY" || rc=1; }
+    else
+      WHEN="none, reboots $REBOOT_TIME"
+      [ "$REBOOT_WITH_USERS" = no ] && WHEN+=" unless someone is logged in"
+      wants changes && { send "🔄" REBOOT "$PRIO_INFO" "Action: $WHEN
+$SUMMARY" || rc=1; }
+    fi
+  elif [ "$COUNT" -gt 0 ]; then
+    wants changes && { send "✅" OK "$PRIO_INFO" "Action: none
+$SUMMARY" || rc=1; }
+  else
+    wants all && { send "✅" OK "$PRIO_INFO" "Action: none
+Nothing to update" || rc=1; }
+  fi
+fi
+
+# Mark the run as reported only if sending worked, so it is retried
+[ "$rc" = 0 ] && echo "$START" > "$STATE/last-run"
+exit "$rc"

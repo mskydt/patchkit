@@ -1,0 +1,160 @@
+#!/bin/bash
+# patchkit-setup: configures unattended-upgrades from patchkit.conf.
+#   sudo bash patchkit-setup              install or re-apply
+#   sudo bash patchkit-setup --dry-run    show what would be done
+#   sudo bash patchkit-setup --uninstall  remove patchkit's settings
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+ETC=/etc/patchkit
+APT=/etc/apt/apt.conf.d/zz-patchkit
+SD=/etc/systemd/system
+NOTIFY=/usr/local/sbin/patchkit-notify
+MODE=${1:-install}
+
+die()  { echo "ERROR: $*" >&2; exit 1; }
+warn() { echo "WARNING: $*" >&2; }
+
+case $MODE in install|--dry-run|--uninstall) ;; *) die "unknown option $MODE";; esac
+[ "$(id -u)" = 0 ] || die "run with sudo"
+
+if [ "$MODE" = --uninstall ]; then
+  rm -f "$APT" "$NOTIFY" "$SD"/apt-daily{,-upgrade}.timer.d/patchkit.conf \
+        "$SD/apt-daily-upgrade.service.d/patchkit.conf"
+  systemctl daemon-reload
+  systemctl restart apt-daily.timer apt-daily-upgrade.timer
+  echo "Removed. $ETC is kept; delete it by hand if you no longer need it."
+  exit 0
+fi
+
+# --- Load and check the config ------------------------------------
+command -v apt-get >/dev/null || die "this machine does not use apt"
+! command -v pveversion >/dev/null || die "this is a Proxmox host: patch it manually"
+for f in patchkit.conf patchkit-notify; do
+  [ -f "$HERE/$f" ] || die "$f must be in the same folder as patchkit-setup"
+done
+. "$HERE/patchkit.conf"
+[ -f "$ETC/local.conf" ] && . "$ETC/local.conf"
+
+TYPE=$PROFILE
+if [ "$TYPE" = auto ]; then
+  if systemd-detect-virt --container --quiet; then TYPE=lxc
+  elif [ -e "$SD/display-manager.service" ]; then TYPE=desktop
+  else TYPE=server; fi
+fi
+case $TYPE in
+  server)  LEVEL=$LEVEL_SERVER;  REBOOT=$REBOOT_SERVER ;;
+  lxc)     LEVEL=$LEVEL_LXC;     REBOOT=$REBOOT_LXC ;;
+  desktop) LEVEL=$LEVEL_DESKTOP; REBOOT=$REBOOT_DESKTOP ;;
+  *) die "PROFILE must be auto, server, lxc or desktop" ;;
+esac
+[[ $LEVEL =~ ^(none|errors|action|changes|all)$ ]] || die "unknown notification level: $LEVEL"
+[[ $REBOOT =~ ^(yes|no)$ && $REBOOT_WITH_USERS =~ ^(yes|no)$ ]] || die "reboot settings must be yes or no"
+[[ $REBOOT_TIME =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "REBOOT_TIME must look like 03:00"
+[[ $UPDATE_SCOPE =~ ^(default|all)$ ]] || die "UPDATE_SCOPE must be default or all"
+for p in "$PRIO_INFO" "$PRIO_ACTION" "$PRIO_FAILED"; do
+  [[ $p =~ ^(-2|-1|0|1)$ ]] || die "priorities must be -2, -1, 0 or 1"
+done
+[[ $INFO_KEEP_DAYS =~ ^[1-9][0-9]*$ && $ERROR_REPEAT_HOURS =~ ^[1-9][0-9]*$ ]] ||
+  die "INFO_KEEP_DAYS and ERROR_REPEAT_HOURS must be whole numbers above 0"
+for t in "$DOWNLOAD_TIMES" "$INSTALL_TIMES"; do
+  systemd-analyze calendar "$t" >/dev/null 2>&1 || die "invalid schedule: $t"
+done
+systemd-analyze timespan "$RANDOM_DELAY" >/dev/null 2>&1 || die "invalid RANDOM_DELAY: $RANDOM_DELAY"
+
+# Without a working logind, a delayed reboot can happen at once instead
+if [ "$REBOOT" = yes ] && ! loginctl list-users >/dev/null 2>&1; then
+  warn "systemd-logind does not respond, so reboots cannot be scheduled safely."
+  warn "Automatic reboot is turned OFF here. In LXC, enabling nesting often fixes it."
+  REBOOT=no
+fi
+
+ZONE=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo unknown)
+echo "Type: $TYPE | Notify: $LEVEL | Auto reboot: $REBOOT ($REBOOT_TIME) | Time zone: $ZONE"
+[[ $ZONE != *UTC* ]] || warn "time zone is UTC. Fix: timedatectl set-timezone Europe/Copenhagen"
+
+# --- Build the settings -------------------------------------------
+bool() { [ "$1" = yes ] && echo true || echo false; }
+APT_CONF="// Written by patchkit-setup. Edit patchkit.conf instead.
+APT::Periodic::Enable \"1\";
+APT::Periodic::Update-Package-Lists \"always\";
+APT::Periodic::Unattended-Upgrade \"always\";
+Unattended-Upgrade::Automatic-Reboot \"$(bool "$REBOOT")\";
+Unattended-Upgrade::Automatic-Reboot-Time \"$REBOOT_TIME\";
+Unattended-Upgrade::Automatic-Reboot-WithUsers \"$(bool "$REBOOT_WITH_USERS")\";"
+if [ "$UPDATE_SCOPE" = all ]; then
+  if [ "$(. /etc/os-release; echo "$ID")" = ubuntu ]; then
+    APT_CONF+=$'\n''Unattended-Upgrade::Allowed-Origins { "${distro_id}:${distro_codename}-updates"; };'
+  else
+    APT_CONF+=$'\n''Unattended-Upgrade::Origins-Pattern { "origin=Debian,codename=${distro_codename}-updates"; "origin=Raspbian,codename=${distro_codename}"; "origin=Raspberry Pi Foundation,codename=${distro_codename}"; };'
+  fi
+fi
+timer() { printf '[Timer]\nOnCalendar=\nOnCalendar=%s\nRandomizedDelaySec=%s\n' "$1" "$RANDOM_DELAY"; }
+# The empty ExecStopPost= also clears an older uu-notify hook
+SERVICE="[Service]
+Environment=LC_ALL=C
+ExecStopPost=
+ExecStopPost=-$NOTIFY"
+
+if [ "$MODE" = --dry-run ]; then
+  printf '\n## %s\n%s\n' "$APT" "$APT_CONF" \
+    "$SD/apt-daily.timer.d/patchkit.conf" "$(timer "$DOWNLOAD_TIMES")" \
+    "$SD/apt-daily-upgrade.timer.d/patchkit.conf" "$(timer "$INSTALL_TIMES")" \
+    "$SD/apt-daily-upgrade.service.d/patchkit.conf" "$SERVICE"
+  printf '\nNothing was changed.\n'
+  exit 0
+fi
+
+# --- Install ------------------------------------------------------
+install -d -m 755 "$ETC"
+SECRETS=$ETC/secrets.conf
+write_secrets() {
+  (umask 077; printf '# Pushover keys, only stored on this machine\nPUSHOVER_TOKEN=%s\nPUSHOVER_USER=%s\n' "$1" "$2" > "$SECRETS")
+}
+[ -f "$SECRETS" ] || write_secrets "" ""
+chmod 600 "$SECRETS"
+keys_ok() {
+  local PUSHOVER_TOKEN="" PUSHOVER_USER=""
+  . "$SECRETS"
+  [[ $PUSHOVER_TOKEN =~ ^[A-Za-z0-9]{30}$ && $PUSHOVER_USER =~ ^[A-Za-z0-9]{30}$ ]]
+}
+if [ "$LEVEL" != none ] && ! keys_ok; then
+  if [ -t 0 ]; then
+    echo "Enter your Pushover keys (30 characters each, hidden while you type)."
+    read -rsp "Application token: " token; echo
+    read -rsp "User key: " user; echo
+    [[ $token =~ ^[A-Za-z0-9]{30}$ && $user =~ ^[A-Za-z0-9]{30}$ ]] ||
+      die "a key must be 30 letters and digits. Nothing was saved, run setup again"
+    write_secrets "$token" "$user"
+  else
+    die "fill in $SECRETS, then run setup again"
+  fi
+fi
+MISSING=()
+for p in unattended-upgrades curl; do
+  [[ $(dpkg-query -W -f='${Status}' "$p" 2>/dev/null || true) == *'ok installed'* ]] || MISSING+=("$p")
+done
+if [ ${#MISSING[@]} -gt 0 ]; then
+  apt-get update || warn "apt update failed, trying to install anyway"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y "${MISSING[@]}"
+fi
+
+install -d -m 755 "$ETC" "$SD"/apt-daily{,-upgrade}.timer.d "$SD/apt-daily-upgrade.service.d"
+[ "$HERE" = "$ETC" ] || install -m 644 "$HERE/patchkit.conf" "$ETC/patchkit.conf"
+printf 'TYPE=%s\nLEVEL=%s\nREBOOT=%s\n' "$TYPE" "$LEVEL" "$REBOOT" > "$ETC/effective.conf"
+install -m 755 "$HERE/patchkit-notify" "$NOTIFY"
+echo "$APT_CONF" > "$APT"
+timer "$DOWNLOAD_TIMES" > "$SD/apt-daily.timer.d/patchkit.conf"
+timer "$INSTALL_TIMES"  > "$SD/apt-daily-upgrade.timer.d/patchkit.conf"
+echo "$SERVICE" > "$SD/apt-daily-upgrade.service.d/patchkit.conf"
+
+apt-config dump >/dev/null || die "apt rejects $APT"
+systemctl daemon-reload
+systemctl enable apt-daily.timer apt-daily-upgrade.timer
+systemctl restart apt-daily.timer apt-daily-upgrade.timer
+systemctl list-timers 'apt-daily*' --no-pager || true
+
+if [ "$LEVEL" != none ]; then
+  echo; echo "Sending a test message..."
+  "$NOTIFY" --test && echo || die "Pushover did not accept the message, check $ETC/secrets.conf"
+fi
+echo "Done."
