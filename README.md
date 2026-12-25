@@ -123,7 +123,23 @@ sudo /opt/patchkit/patchkit-setup
 
 ### Which updates are installed
 
-`UPDATE_SCOPE=default` installs what the distribution selects, mainly security updates. `UPDATE_SCOPE=all` adds its regular updates. Third-party repositories are not included.
+Set `UPDATE_SCOPE` to one of these. Each one includes the ones above it.
+
+| Value | Installs |
+|---|---|
+| `default` | What the distribution selects, mainly security updates |
+| `all` | Regular updates from the distribution |
+| `third-party` | Updates from every other repository on the machine, such as Docker or PPAs |
+
+With `third-party`, a vendor can release a new major version that is installed unattended. Hold back packages you want to update yourself:
+
+```bash
+sudo apt-mark hold docker-ce docker-ce-cli containerd.io
+```
+
+Use `apt-mark showhold` to list them and `apt-mark unhold` to release them. Held packages get no updates at all, including security fixes, so update them by hand.
+
+Software installed outside `apt`, such as snaps, Flatpaks and Docker images, is not covered.
 
 ## Notifications
 
@@ -204,6 +220,7 @@ The last command installs updates. If one of them requires a reboot, the machine
 | Area | Status |
 |---|---|
 | Real upgrade run on Ubuntu 24.04 | Tested |
+| `third-party` updates and held packages, with local test repositories | Tested |
 | Every message type and notification level | Tested, with Pushover simulated |
 | Repeated failures, broken repository, failed delivery | Tested, with Pushover simulated |
 | Setup from a fresh clone, key entry, uninstall | Tested, with systemd simulated |

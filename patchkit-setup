@@ -50,7 +50,7 @@ esac
 [[ $LEVEL =~ ^(none|errors|action|changes|all)$ ]] || die "unknown notification level: $LEVEL"
 [[ $REBOOT =~ ^(yes|no)$ && $REBOOT_WITH_USERS =~ ^(yes|no)$ ]] || die "reboot settings must be yes or no"
 [[ $REBOOT_TIME =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "REBOOT_TIME must look like 03:00"
-[[ $UPDATE_SCOPE =~ ^(default|all)$ ]] || die "UPDATE_SCOPE must be default or all"
+[[ $UPDATE_SCOPE =~ ^(default|all|third-party)$ ]] || die "UPDATE_SCOPE must be default, all or third-party"
 for p in "$PRIO_INFO" "$PRIO_ACTION" "$PRIO_FAILED"; do
   [[ $p =~ ^(-2|-1|0|1)$ ]] || die "priorities must be -2, -1, 0 or 1"
 done
@@ -69,7 +69,7 @@ if [ "$REBOOT" = yes ] && ! loginctl list-users >/dev/null 2>&1; then
 fi
 
 ZONE=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo unknown)
-echo "Type: $TYPE | Notify: $LEVEL | Auto reboot: $REBOOT ($REBOOT_TIME) | Time zone: $ZONE"
+echo "Type: $TYPE | Notify: $LEVEL | Auto reboot: $REBOOT ($REBOOT_TIME) | Updates: $UPDATE_SCOPE | Time zone: $ZONE"
 [[ $ZONE != *UTC* ]] || warn "time zone is UTC. Fix: timedatectl set-timezone Europe/Copenhagen"
 
 # --- Build the settings -------------------------------------------
@@ -81,7 +81,10 @@ APT::Periodic::Unattended-Upgrade \"always\";
 Unattended-Upgrade::Automatic-Reboot \"$(bool "$REBOOT")\";
 Unattended-Upgrade::Automatic-Reboot-Time \"$REBOOT_TIME\";
 Unattended-Upgrade::Automatic-Reboot-WithUsers \"$(bool "$REBOOT_WITH_USERS")\";"
-if [ "$UPDATE_SCOPE" = all ]; then
+if [ "$UPDATE_SCOPE" = third-party ]; then
+  # Matches every repository configured on the machine
+  APT_CONF+=$'\n''Unattended-Upgrade::Origins-Pattern { "origin=*"; };'
+elif [ "$UPDATE_SCOPE" = all ]; then
   if [ "$(. /etc/os-release; echo "$ID")" = ubuntu ]; then
     APT_CONF+=$'\n''Unattended-Upgrade::Allowed-Origins { "${distro_id}:${distro_codename}-updates"; };'
   else
