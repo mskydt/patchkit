@@ -10,6 +10,7 @@ One shared config file covers servers, LXC containers and desktops. The setup sc
 - [Prerequisites](#prerequisites)
 - [Installation](#installation)
 - [How it works](#how-it-works)
+- [Setup options](#setup-options)
 - [Configuration](#configuration)
 - [Notifications](#notifications)
 - [Testing](#testing)
@@ -92,12 +93,22 @@ Download and install times vary by up to 10 minutes.
 |---|---|
 | `/etc/patchkit/patchkit.conf` | Installed copy of the shared settings |
 | `/etc/patchkit/secrets.conf` | Pushover keys, readable by root only |
-| `/etc/patchkit/local.conf` | Optional exceptions for this machine |
+| `/etc/patchkit/local.conf` | Exceptions for this machine, created with every setting commented out |
 | `/etc/patchkit/effective.conf` | The detected type and active level, written by setup |
 | `/usr/local/sbin/patchkit-notify` | Installed notification script |
 | `/etc/apt/apt.conf.d/zz-patchkit` | Settings for `unattended-upgrades` |
 | `/etc/systemd/system/apt-daily*.d/patchkit.conf` | Schedule and notification hook |
 | `/var/lib/patchkit/` | Remembers what has already been reported |
+
+## Setup options
+
+| Option | What it does |
+|---|---|
+| (none) | Installs, or applies changed settings |
+| `--dry-run` | Shows what would be configured, changes nothing |
+| `--reset-local` | Resets this machine's own settings to the shared defaults |
+| `--uninstall` | Removes patchkit's settings |
+| `--help` | Shows the help page |
 
 ## Configuration
 
@@ -113,13 +124,35 @@ A machine with a graphical login counts as a desktop.
 
 ### Change one machine only
 
-Put only the lines that differ in `/etc/patchkit/local.conf`, then run setup again. For example, for a server with a graphical login that should reboot later:
+The first time setup runs, it creates `/etc/patchkit/local.conf` with every setting commented out.
+
+1. Open the file:
+
+   ```bash
+   sudo nano /etc/patchkit/local.conf
+   ```
+
+2. Remove the `#` in front of a setting and change its value:
+
+   ```bash
+   REBOOT_TIME=04:30
+   ```
+
+3. Apply it:
+
+   ```bash
+   sudo /opt/patchkit/patchkit-setup
+   ```
+
+Setup prints the active exceptions under `Local exceptions`. Settings that are still commented out follow the shared `patchkit.conf`.
+
+Setup keeps your changes in `local.conf`. To undo all of them, or to get a fresh file after new settings have been added:
 
 ```bash
-sudo mkdir -p /etc/patchkit
-printf 'PROFILE=server\nREBOOT_TIME=04:30\n' | sudo tee /etc/patchkit/local.conf
-sudo /opt/patchkit/patchkit-setup
+sudo /opt/patchkit/patchkit-setup --reset-local
 ```
+
+This saves the old file as `local.conf.bak`, creates a new one with everything commented out, and applies the shared settings. The Pushover keys are not affected.
 
 ### Which updates are installed
 

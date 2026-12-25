@@ -1,8 +1,6 @@
 #!/bin/bash
 # patchkit-setup: configures unattended-upgrades from patchkit.conf.
-#   sudo bash patchkit-setup              install or re-apply
-#   sudo bash patchkit-setup --dry-run    show what would be done
-#   sudo bash patchkit-setup --uninstall  remove patchkit's settings
+# Run "patchkit-setup --help" for all options.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ETC=/etc/patchkit
@@ -14,7 +12,41 @@ MODE=${1:-install}
 die()  { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARNING: $*" >&2; }
 
-case $MODE in install|--dry-run|--uninstall) ;; *) die "unknown option $MODE";; esac
+usage() {
+  cat <<'HELP'
+patchkit-setup: configures automatic updates and Pushover notifications
+
+Usage:
+  sudo /opt/patchkit/patchkit-setup [OPTION]
+
+Options:
+  (none)         Install, or apply changed settings
+  --dry-run      Show what would be configured, change nothing
+  --reset-local  Reset this machine's own settings to the shared defaults,
+                 then apply them. The old file is saved as local.conf.bak
+  --uninstall    Remove patchkit's settings from this machine
+  -h, --help     Show this help
+
+Settings:
+  patchkit.conf                Shared by all machines, next to this script
+  /etc/patchkit/local.conf     Exceptions for this machine only
+  /etc/patchkit/secrets.conf   Pushover keys
+
+  Change a setting in local.conf, then run setup again to apply it.
+
+Examples:
+  sudo nano /etc/patchkit/local.conf    Edit this machine's settings
+  sudo patchkit-notify --test           Send a test message
+  systemctl list-timers 'apt-daily*'    Show the next runs
+HELP
+}
+
+[ $# -le 1 ] || die "use one option at a time, see --help"
+case $MODE in
+  -h|--help) usage; exit 0 ;;
+  install|--dry-run|--reset-local|--uninstall) ;;
+  *) die "unknown option: $MODE, see --help" ;;
+esac
 [ "$(id -u)" = 0 ] || die "run with sudo"
 
 if [ "$MODE" = --uninstall ]; then
@@ -33,7 +65,8 @@ for f in patchkit.conf patchkit-notify; do
   [ -f "$HERE/$f" ] || die "$f must be in the same folder as patchkit-setup"
 done
 . "$HERE/patchkit.conf"
-[ -f "$ETC/local.conf" ] && . "$ETC/local.conf"
+# A reset ignores local.conf, so it also works when that file is broken
+[ "$MODE" = --reset-local ] || [ ! -f "$ETC/local.conf" ] || . "$ETC/local.conf"
 
 TYPE=$PROFILE
 if [ "$TYPE" = auto ]; then
@@ -72,6 +105,13 @@ ZONE=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/
 echo "Type: $TYPE | Notify: $LEVEL | Auto reboot: $REBOOT ($REBOOT_TIME) | Updates: $UPDATE_SCOPE | Time zone: $ZONE"
 [[ $ZONE != *UTC* ]] || warn "time zone is UTC. Fix: timedatectl set-timezone Europe/Copenhagen"
 
+LOCAL=$(grep -E '^[[:space:]]*[A-Z_]+=' "$ETC/local.conf" 2>/dev/null | paste -sd' ' || true)
+if [ "$MODE" = --reset-local ]; then
+  echo "Local exceptions being reset: ${LOCAL:-none}"
+else
+  echo "Local exceptions: ${LOCAL:-none}"
+fi
+
 # --- Build the settings -------------------------------------------
 bool() { [ "$1" = yes ] && echo true || echo false; }
 APT_CONF="// Written by patchkit-setup. Edit patchkit.conf instead.
@@ -109,6 +149,27 @@ fi
 
 # --- Install ------------------------------------------------------
 install -d -m 755 "$ETC"
+if [ "$MODE" = --reset-local ] && [ -f "$ETC/local.conf" ]; then
+  # Without changes there is nothing to save, and an older backup is kept
+  if grep -qEv '^[[:space:]]*(#|$)' "$ETC/local.conf"; then
+    mv "$ETC/local.conf" "$ETC/local.conf.bak"
+    echo "Saved the old settings as $ETC/local.conf.bak"
+  else
+    rm "$ETC/local.conf"
+  fi
+fi
+# Template for local exceptions: every setting, commented out
+if [ ! -f "$ETC/local.conf" ]; then
+  {
+    echo "# Exceptions for THIS machine only. Setup keeps your changes here."
+    echo "# Remove the # in front of a setting, change it, then run setup again."
+    echo "# Lines that still start with # follow the shared patchkit.conf."
+    echo
+    sed -e '1,/^$/d' -e 's/^[A-Z_]*=/#&/' "$HERE/patchkit.conf"
+  } > "$ETC/local.conf"
+  chmod 644 "$ETC/local.conf"
+  echo "Created $ETC/local.conf for settings that only apply to this machine."
+fi
 SECRETS=$ETC/secrets.conf
 write_secrets() {
   (umask 077; printf '# Pushover keys, only stored on this machine\nPUSHOVER_TOKEN=%s\nPUSHOVER_USER=%s\n' "$1" "$2" > "$SECRETS")
