@@ -1,6 +1,8 @@
 #!/bin/bash
 # patchkit-notify: runs after each unattended-upgrades run.
-# Use "patchkit-notify --test" to send a test message.
+#   --test    send a test message
+#   --start   used by systemd when a run starts (test mode only)
+#   --boot    used by systemd when the machine starts (test mode only)
 export LC_ALL=C
 ETC=/etc/patchkit
 STATE=/var/lib/patchkit
@@ -11,6 +13,16 @@ mkdir -p "$STATE"
 [ -f "$ETC/local.conf" ] && . "$ETC/local.conf"
 . "$ETC/secrets.conf"
 . "$ETC/effective.conf"     # written by patchkit-setup: LEVEL, REBOOT, TYPE
+
+TESTING=no
+if [ -n "${TEST_UNTIL:-}" ] && [[ ! $(date +%F) > $TEST_UNTIL ]]; then
+  TESTING=yes; LEVEL=all; PRIO_INFO=0
+fi
+
+planned_reboot() { # time of a scheduled reboot in seconds, or nothing
+  local f=/run/systemd/shutdown/scheduled
+  grep -qs '^MODE=reboot' "$f" && sed -n 's/^USEC=\([0-9]*\)[0-9]\{6\}$/\1/p' "$f"
+}
 
 send() { # icon status priority message
   local keep=()
@@ -28,12 +40,43 @@ send() { # icon status priority message
 if [ "$1" = --test ]; then
   send "🔔" TEST 0 "Type: $TYPE
 Level: $LEVEL
-Automatic reboot: $REBOOT"
+Automatic reboot: $REBOOT
+Test mode: $([ "$TESTING" = yes ] && echo "on until $TEST_UNTIL" || echo off)"
   exit
+fi
+
+if [ "$1" = --start ]; then
+  [ "$TESTING" = yes ] || exit 0
+  send "▶️" "RUN STARTED" 0 "Checking for and installing updates.
+Started: $(date '+%F %H:%M')"
+  exit
+fi
+
+if [ "$1" = --boot ]; then
+  NOW=$(date +%s)
+  PLAN=$(cat "$STATE/planned-reboot" 2>/dev/null || echo 0)
+  rm -f "$STATE/planned-reboot"
+  [ "$TESTING" = yes ] || exit 0
+  if [ "$NOW" -ge "$PLAN" ] && [ $((NOW - PLAN)) -le 900 ]; then
+    WHY="planned reboot after updates"
+  else
+    WHY="not patchkit (backup, power loss or manual restart)"
+  fi
+  # The network may need a moment after a start
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    send "🟢" "MACHINE STARTED" 0 "Started: $(date -d "@$NOW" '+%F %H:%M')
+Reason: $WHY" && exit 0
+    sleep "${RETRY_WAIT:-30}"
+  done
+  exit 1
 fi
 
 rank() { case $1 in none) echo 0;; errors) echo 1;; action) echo 2;; changes) echo 3;; all) echo 4;; esac; }
 wants() { [ "$(rank "$LEVEL")" -ge "$(rank "$1")" ]; }
+# Remember a planned reboot, so the next start can be explained
+PLAN=$(planned_reboot)
+if [ -n "$PLAN" ]; then echo "$PLAN" > "$STATE/planned-reboot"; else rm -f "$STATE/planned-reboot"; fi
+
 wants errors || exit 0
 
 # --- Read the newest run from the log, unless already reported ----
@@ -60,6 +103,14 @@ fi
 # --- Decide -------------------------------------------------------
 SUMMARY="Updated: $COUNT"
 [ "$COUNT" -gt 0 ] && SUMMARY+=" ($(cut -d' ' -f1-5 <<<"$PKGS")$([ "$COUNT" -gt 5 ] && echo ' ...'))"
+
+if [ "$TESTING" = yes ]; then
+  SUMMARY="Still waiting: $(apt list --upgradable 2>/dev/null | grep -c 'upgradable from')
+Reboot planned: $([ -n "$PLAN" ] && date -d "@$PLAN" '+%F %H:%M' || echo no)
+Finished: $(date '+%F %H:%M')
+Updated: $COUNT${PKGS:+ ($PKGS)}"
+  rm -f "$STATE/last-error"   # repeat errors on every run
+fi
 
 rc=0
 if [ -n "$ERR" ]; then
@@ -89,7 +140,7 @@ $SUMMARY" || rc=1; }
 $SUMMARY" || rc=1; }
   else
     wants all && { send "✅" OK "$PRIO_INFO" "Action: none
-Nothing to update" || rc=1; }
+$([ "$TESTING" = yes ] && echo "$SUMMARY" || echo "Nothing to update")" || rc=1; }
   fi
 fi
 

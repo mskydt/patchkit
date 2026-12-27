@@ -52,6 +52,8 @@ esac
 if [ "$MODE" = --uninstall ]; then
   rm -f "$APT" "$NOTIFY" "$SD"/apt-daily{,-upgrade}.timer.d/patchkit.conf \
         "$SD/apt-daily-upgrade.service.d/patchkit.conf"
+  systemctl disable patchkit-boot.service 2>/dev/null || true
+  rm -f "$SD/patchkit-boot.service"
   systemctl daemon-reload
   systemctl restart apt-daily.timer apt-daily-upgrade.timer
   echo "Removed. $ETC is kept; delete it by hand if you no longer need it."
@@ -84,6 +86,12 @@ esac
 [[ $REBOOT =~ ^(yes|no)$ && $REBOOT_WITH_USERS =~ ^(yes|no)$ ]] || die "reboot settings must be yes or no"
 [[ $REBOOT_TIME =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "REBOOT_TIME must look like 03:00"
 [[ $UPDATE_SCOPE =~ ^(default|all|third-party)$ ]] || die "UPDATE_SCOPE must be default, all or third-party"
+TEST=no
+if [ -n "${TEST_UNTIL:-}" ]; then
+  [[ $TEST_UNTIL =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && date -d "$TEST_UNTIL" >/dev/null 2>&1 ||
+    die "TEST_UNTIL must be a date like 2027-01-10, or empty"
+  [[ $(date +%F) > $TEST_UNTIL ]] || TEST=yes
+fi
 for p in "$PRIO_INFO" "$PRIO_ACTION" "$PRIO_FAILED"; do
   [[ $p =~ ^(-2|-1|0|1)$ ]] || die "priorities must be -2, -1, 0 or 1"
 done
@@ -103,6 +111,7 @@ fi
 
 ZONE=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo unknown)
 echo "Type: $TYPE | Notify: $LEVEL | Auto reboot: $REBOOT ($REBOOT_TIME) | Updates: $UPDATE_SCOPE | Time zone: $ZONE"
+echo "Install: $INSTALL_TIMES | Test mode: $([ "$TEST" = yes ] && echo "on until $TEST_UNTIL" || echo off)"
 [[ $ZONE != *UTC* ]] || warn "time zone is UTC. Fix: timedatectl set-timezone Europe/Copenhagen"
 
 LOCAL=$(grep -E '^[[:space:]]*[A-Z_]+=' "$ETC/local.conf" 2>/dev/null | paste -sd' ' || true)
@@ -135,14 +144,28 @@ timer() { printf '[Timer]\nOnCalendar=\nOnCalendar=%s\nRandomizedDelaySec=%s\n' 
 # The empty ExecStopPost= also clears an older uu-notify hook
 SERVICE="[Service]
 Environment=LC_ALL=C
+ExecStartPre=-$NOTIFY --start
 ExecStopPost=
 ExecStopPost=-$NOTIFY"
+
+BOOT="[Unit]
+Description=patchkit: report that the machine has started
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$NOTIFY --boot
+
+[Install]
+WantedBy=multi-user.target"
 
 if [ "$MODE" = --dry-run ]; then
   printf '\n## %s\n%s\n' "$APT" "$APT_CONF" \
     "$SD/apt-daily.timer.d/patchkit.conf" "$(timer "$DOWNLOAD_TIMES")" \
     "$SD/apt-daily-upgrade.timer.d/patchkit.conf" "$(timer "$INSTALL_TIMES")" \
-    "$SD/apt-daily-upgrade.service.d/patchkit.conf" "$SERVICE"
+    "$SD/apt-daily-upgrade.service.d/patchkit.conf" "$SERVICE" \
+    "$SD/patchkit-boot.service" "$BOOT"
   printf '\nNothing was changed.\n'
   exit 0
 fi
@@ -181,7 +204,7 @@ keys_ok() {
   . "$SECRETS"
   [[ $PUSHOVER_TOKEN =~ ^[A-Za-z0-9]{30}$ && $PUSHOVER_USER =~ ^[A-Za-z0-9]{30}$ ]]
 }
-if [ "$LEVEL" != none ] && ! keys_ok; then
+if { [ "$LEVEL" != none ] || [ "$TEST" = yes ]; } && ! keys_ok; then
   if [ -t 0 ]; then
     echo "Enter your Pushover keys (30 characters each, hidden while you type)."
     read -rsp "Application token: " token; echo
@@ -210,14 +233,15 @@ echo "$APT_CONF" > "$APT"
 timer "$DOWNLOAD_TIMES" > "$SD/apt-daily.timer.d/patchkit.conf"
 timer "$INSTALL_TIMES"  > "$SD/apt-daily-upgrade.timer.d/patchkit.conf"
 echo "$SERVICE" > "$SD/apt-daily-upgrade.service.d/patchkit.conf"
+echo "$BOOT" > "$SD/patchkit-boot.service"
 
 apt-config dump >/dev/null || die "apt rejects $APT"
 systemctl daemon-reload
-systemctl enable apt-daily.timer apt-daily-upgrade.timer
+systemctl enable apt-daily.timer apt-daily-upgrade.timer patchkit-boot.service
 systemctl restart apt-daily.timer apt-daily-upgrade.timer
 systemctl list-timers 'apt-daily*' --no-pager || true
 
-if [ "$LEVEL" != none ]; then
+if [ "$LEVEL" != none ] || [ "$TEST" = yes ]; then
   echo; echo "Sending a test message..."
   "$NOTIFY" --test && echo || die "Pushover did not accept the message, check $ETC/secrets.conf"
 fi

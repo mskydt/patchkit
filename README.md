@@ -73,11 +73,15 @@ Setup asks for the Pushover keys the first time and ends by sending a test messa
 
 | Time | What happens |
 |---|---|
-| 01:00 and 13:00 | Package lists are downloaded |
-| 01:30 and 13:30 | Updates are installed, then `patchkit-notify` runs |
-| 03:00 | The machine reboots, if an update requires it and automatic reboot is on |
+| 04:00 and 16:00 | Package lists are downloaded |
+| 04:30 and 16:30 | Updates are installed, then `patchkit-notify` runs |
+| 06:00 | The machine reboots, if an update requires it and automatic reboot is on |
 
 Download and install times vary by up to 10 minutes.
+
+If a scheduled run was missed, systemd catches up as soon as it can. Running setup can therefore start an update run right away.
+
+Keep the schedule clear of backups. A backup that stops the machine during an update can leave packages half installed.
 
 ### Files in this repository
 
@@ -98,6 +102,7 @@ Download and install times vary by up to 10 minutes.
 | `/usr/local/sbin/patchkit-notify` | Installed notification script |
 | `/etc/apt/apt.conf.d/zz-patchkit` | Settings for `unattended-upgrades` |
 | `/etc/systemd/system/apt-daily*.d/patchkit.conf` | Schedule and notification hook |
+| `/etc/systemd/system/patchkit-boot.service` | Reports a start of the machine in test mode |
 | `/var/lib/patchkit/` | Remembers what has already been reported |
 
 ## Setup options
@@ -116,8 +121,8 @@ Download and install times vary by up to 10 minutes.
 
 | Machine type | Notification level | Automatic reboot |
 |---|---|---|
-| Server | `changes` | Yes, 03:00 |
-| LXC container | `action` | Yes, 03:00 |
+| Server | `changes` | Yes, 06:00 |
+| LXC container | `action` | Yes, 06:00 |
 | Desktop | `action` | No |
 
 A machine with a graphical login counts as a desktop.
@@ -135,7 +140,7 @@ The first time setup runs, it creates `/etc/patchkit/local.conf` with every sett
 2. Remove the `#` in front of a setting and change its value:
 
    ```bash
-   REBOOT_TIME=04:30
+   REBOOT_TIME=06:30
    ```
 
 3. Apply it:
@@ -221,6 +226,24 @@ E: The repository 'http://... Release' does not have a Release file.
 Log: journalctl -u apt-daily-upgrade
 ```
 
+### Test mode
+
+Set a date in `local.conf` to follow everything that happens on a machine, then run setup:
+
+```bash
+TEST_UNTIL=2027-01-10
+```
+
+Up to and including that day you also get these messages, all with sound:
+
+| Title | When |
+|---|---|
+| ▶️ RUN STARTED | An update run begins |
+| ✅ OK, 🔄 REBOOT or ❌ FAILED | Every run ends, with the full package list, updates still waiting and any planned reboot |
+| 🟢 MACHINE STARTED | The machine starts, and whether patchkit planned it |
+
+Test mode overrides the notification level and turns itself off after the date.
+
 ### What counts as a failure
 
 - `unattended-upgrades` logs an error.
@@ -257,8 +280,9 @@ The last command installs updates. If one of them requires a reboot, the machine
 | Every message type and notification level | Tested, with Pushover simulated |
 | Repeated failures, broken repository, failed delivery | Tested, with Pushover simulated |
 | Setup from a fresh clone, key entry, uninstall | Tested, with systemd simulated |
-| Timers and scheduled reboot | Not tested |
-| LXC containers, Debian, Raspberry Pi OS | Not tested |
+| Setup, schedule and Pushover in one LXC container | Tested |
+| Test mode | Tested, with systemd and Pushover simulated |
+| Virtual machines, desktops, Raspberry Pi OS | Not tested |
 
 Try it on one unimportant machine first.
 
